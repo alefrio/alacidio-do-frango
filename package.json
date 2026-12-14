@@ -1,0 +1,15 @@
+{
+  "name": "alacidio-do-frango",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "netlify dev",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.13"
+  },
+  "devDependencies": {
+    "netlify-cli": "^27.29.0"
+  }
+}
