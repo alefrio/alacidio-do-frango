@@ -1,7 +1,7 @@
 import { getStore as netlifyGetStore } from "@netlify/blobs";
 import { createHash } from "node:crypto";
 import { catalogForSettings, DEFAULT_STORE_SETTINGS } from "./_shared/catalog.mjs";
-import { DatabaseUnavailableError, getDatabase, inTransaction } from "./_shared/database.mjs";
+import { databaseFailure, getDatabase, inTransaction } from "./_shared/database.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -153,6 +153,7 @@ function fingerprintRequest({ customerName, customerNote, paymentMethod, items }
 export function createOrdersHandler({
   getDatabaseFn = getDatabase,
   getStore = netlifyGetStore,
+  env = process.env,
 } = {}) {
   return async function ordersHandler(request) {
     try {
@@ -188,7 +189,7 @@ export function createOrdersHandler({
         paymentMethod,
         items: body.items,
       });
-      const database = getDatabaseFn();
+      const database = getDatabaseFn(env);
       const existing = await database.query(
         "SELECT order_number, request_fingerprint FROM orders WHERE submission_key = $1",
         [submissionKey],
@@ -282,13 +283,21 @@ export function createOrdersHandler({
         hasUnpricedItems: result.duplicate ? undefined : order.hasUnpricedItems,
       }, result.duplicate ? 200 : 201);
     } catch (error) {
-      if (error instanceof HttpError || error instanceof DatabaseUnavailableError) {
+      if (error instanceof HttpError) {
         return response({
           error: error.message,
-          code: error.code || (error instanceof DatabaseUnavailableError ? "DATABASE_NOT_CONFIGURED" : undefined),
+          code: error.code,
         }, error.status);
       }
-      console.error("Order submission failed:", error instanceof Error ? error.message : "unknown error");
+      const databaseError = databaseFailure(error);
+      if (databaseError) {
+        return response({ error: databaseError.message, code: databaseError.code }, databaseError.status);
+      }
+      console.error(
+        "Order submission failed:",
+        error instanceof Error ? error.name : "unknown error",
+        typeof error?.code === "string" ? error.code : "",
+      );
       return response({ error: "Não foi possível registrar o pedido." }, 500);
     }
   };

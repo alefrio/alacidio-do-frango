@@ -324,3 +324,21 @@ test("public order validation rejects inactive products and invalid fractional u
   const invalidProduct = await fixture.orders(request("orders", { method: "POST", body: unavailable }));
   assert.equal(invalidProduct.status, 400);
 });
+
+test("administrative API distinguishes database authentication failures", async (t) => {
+  const fixture = await setup();
+  t.after(() => fixture.db.close());
+  const handler = createAdminApiHandler({
+    env: fixture.env,
+    getStore: fixture.getStore,
+    getDatabaseFn() {
+      throw Object.assign(new Error("private connection details"), { code: "28P01" });
+    },
+  });
+
+  const result = await handler(request("admin-api?resource=dashboard", { cookie: fixture.cookie }));
+  const body = await result.json();
+  assert.equal(result.status, 503);
+  assert.equal(body.code, "DATABASE_AUTHENTICATION_FAILED");
+  assert.doesNotMatch(JSON.stringify(body), /private connection details/i);
+});

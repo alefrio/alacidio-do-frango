@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { createDatabasePoolOptions } from "../netlify/functions/_shared/database.mjs";
 
 const { Pool } = pg;
 const migrationFile = "001_initial_admin_schema.sql";
@@ -13,12 +14,8 @@ const migrationPath = join(
   migrationFile,
 );
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL must be set before applying database migrations.");
-}
-
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  ...createDatabasePoolOptions(process.env),
   max: 1,
   connectionTimeoutMillis: 10_000,
 });

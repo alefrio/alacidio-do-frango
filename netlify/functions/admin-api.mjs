@@ -1,7 +1,7 @@
 import { getStore as netlifyGetStore } from "@netlify/blobs";
 import { isAdminAuthenticated } from "./admin.mjs";
 import { catalogForSettings, cloneDefaultCatalog } from "./_shared/catalog.mjs";
-import { DatabaseUnavailableError, getDatabase, inTransaction } from "./_shared/database.mjs";
+import { databaseFailure, getDatabase, inTransaction } from "./_shared/database.mjs";
 
 const STATUSES = ["submitted", "confirmed", "preparing", "completed", "cancelled"];
 const STATUS_TRANSITIONS = {
@@ -852,13 +852,21 @@ export function createAdminApiHandler({
       }
       throw new HttpError(404, "Recurso administrativo não encontrado.");
     } catch (error) {
-      if (error instanceof HttpError || error instanceof DatabaseUnavailableError) {
+      if (error instanceof HttpError) {
         return jsonResponse({
           error: error.message,
-          code: error.code || (error instanceof DatabaseUnavailableError ? "DATABASE_NOT_CONFIGURED" : undefined),
+          code: error.code,
         }, error.status);
       }
-      console.error("Admin API failed:", error instanceof Error ? error.message : "unknown error");
+      const databaseError = databaseFailure(error);
+      if (databaseError) {
+        return jsonResponse({ error: databaseError.message, code: databaseError.code }, databaseError.status);
+      }
+      console.error(
+        "Admin API failed:",
+        error instanceof Error ? error.name : "unknown error",
+        typeof error?.code === "string" ? error.code : "",
+      );
       return jsonResponse({ error: "Não foi possível concluir a operação administrativa." }, 500);
     }
   };
