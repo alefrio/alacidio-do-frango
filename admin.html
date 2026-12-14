@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Painel administrativo | Alacídio do Frango</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <div id="loginView" class="login-view" hidden>
+    <form id="loginForm" class="login-card">
+      <a class="brand-mark" href="/" aria-label="Voltar à loja">AF</a>
+      <p class="eyebrow">ALACÍDIO DO FRANGO</p>
+      <h1>Acesso administrativo</h1>
+      <p class="muted">Entre com a credencial do proprietário para administrar a loja.</p>
+      <label for="loginPassword">Senha do proprietário</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" maxlength="256" required>
+      <p id="loginMessage" class="form-message" role="alert"></p>
+      <button class="button primary wide" type="submit">Entrar no painel</button>
+      <a class="back-link" href="/">← Voltar ao catálogo</a>
+    </form>
+  </div>
+
+  <div id="adminApp" class="admin-app" hidden>
+    <aside id="sidebar" class="sidebar">
+      <a class="sidebar-brand" href="/admin" aria-label="Painel Alacídio do Frango">
+        <span class="brand-mark small">AF</span>
+        <span><b>Alacídio</b><small>ADMINISTRAÇÃO</small></span>
+      </a>
+      <nav class="side-nav" aria-label="Administração">
+        <button type="button" data-page="dashboard"><span class="nav-icon">⌂</span>Visão geral</button>
+        <button type="button" data-page="products"><span class="nav-icon">▦</span>Produtos</button>
+        <button type="button" data-page="orders"><span class="nav-icon">▤</span>Pedidos</button>
+        <button type="button" data-page="stock"><span class="nav-icon">▣</span>Estoque</button>
+        <button type="button" data-page="finance"><span class="nav-icon">R$</span>Financeiro</button>
+        <button type="button" data-page="reports"><span class="nav-icon">▥</span>Relatórios</button>
+        <button type="button" data-page="settings"><span class="nav-icon">⚙</span>Configurações</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <a href="/" class="store-link">↗ Abrir catálogo</a>
+        <button id="logoutButton" type="button" class="logout-button">Sair do painel</button>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <button id="menuToggle" class="icon-button mobile-only" type="button" aria-label="Abrir menu">☰</button>
+        <div><p class="eyebrow">PAINEL DO PROPRIETÁRIO</p><h1 id="pageTitle">Visão geral</h1></div>
+        <span id="databaseState" class="connection-state">Verificando persistência…</span>
+      </header>
+      <div id="globalMessage" class="global-message" role="status" hidden></div>
+      <main id="pageContent" class="page-content"></main>
+    </div>
+  </div>
+
+  <dialog id="productDialog" class="modal">
+    <form id="productForm" method="dialog">
+      <div class="modal-heading"><div><p class="eyebrow">CATÁLOGO</p><h2 id="productDialogTitle">Produto</h2></div><button class="icon-button" value="cancel" aria-label="Fechar">×</button></div>
+      <input id="productId" type="hidden">
+      <div class="form-grid">
+        <label>Nome do produto<input id="productName" maxlength="100" required></label>
+        <label>Nome exibido no pedido<input id="productOrderName" maxlength="120"></label>
+        <label class="span-2">Descrição<textarea id="productDescription" rows="3" maxlength="500"></textarea></label>
+        <label>Categoria<select id="productCategory" required></select></label>
+        <label>Preço por <span id="productPriceUnit">kg</span><input id="productPrice" inputmode="decimal" required></label>
+        <label class="checkbox-label"><input id="productSoldByWeight" type="checkbox"> Vendido por quilograma</label>
+        <label>Custo por <span id="productCostUnit">kg</span> (opcional)<input id="productCost" inputmode="decimal"></label>
+        <label class="checkbox-label"><input id="productTrackStock" type="checkbox"> Controlar estoque</label>
+        <label>Alerta de estoque baixo<input id="productLowStock" inputmode="decimal" placeholder="Opcional"></label>
+        <label class="checkbox-label"><input id="productAvailable" type="checkbox"> Disponível para pedidos</label>
+        <label class="checkbox-label"><input id="productActive" type="checkbox"> Ativo no catálogo</label>
+        <label class="span-2">Foto do produto<input id="productImage" type="file" accept="image/jpeg,image/png,image/webp"><small>JPEG, PNG ou WebP. Até 8 MB antes da otimização.</small></label>
+        <div id="productImagePreview" class="image-preview span-2"></div>
+      </div>
+      <p id="productMessage" class="form-message" role="alert"></p>
+      <div class="modal-actions"><button class="button secondary" value="cancel">Cancelar</button><button id="productSave" class="button primary" type="button">Salvar produto</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="categoryDialog" class="modal compact">
+    <form method="dialog">
+      <div class="modal-heading"><div><p class="eyebrow">CATÁLOGO</p><h2>Categoria</h2></div><button class="icon-button" value="cancel" aria-label="Fechar">×</button></div>
+      <label>Nome da categoria<input id="categoryName" maxlength="60" required></label>
+      <p id="categoryMessage" class="form-message" role="alert"></p>
+      <div class="modal-actions"><button class="button secondary" value="cancel">Cancelar</button><button id="categorySave" class="button primary" type="button">Salvar categoria</button></div>
+    </form>
+  </dialog>
+  <dialog id="orderDialog" class="modal compact">
+    <div class="modal-heading"><div><p class="eyebrow">PEDIDO</p><h2 id="orderDialogTitle">Detalhes</h2></div><button id="orderDialogClose" class="icon-button" type="button" aria-label="Fechar">×</button></div>
+    <div id="orderDetailsContent"></div>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

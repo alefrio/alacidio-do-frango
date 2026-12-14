@@ -100,6 +100,9 @@ test("public config contains no credential and mutations require an authenticate
   assert.equal(publicData.authenticated, false);
   assert.equal("password" in publicData, false);
   assert.equal("senha" in publicData, false);
+  const publicProduct = publicData.catalog[0].products[0];
+  assert.equal("costCentsPerUnit" in publicProduct, false);
+  assert.equal("trackStock" in publicProduct, false);
 
   const unauthorized = await handler(request("POST", { action: "save", settings: settings() }));
   assert.equal(unauthorized.status, 401);
@@ -117,7 +120,9 @@ test("public config contains no credential and mutations require an authenticate
   assert.match(loggedIn.response.headers.get("set-cookie"), /SameSite=Strict/);
 
   const authenticated = await handler(request("GET", undefined, { cookie: loggedIn.cookie }), { ip: "198.51.100.10" });
-  assert.equal((await authenticated.json()).authenticated, true);
+  const authenticatedData = await authenticated.json();
+  assert.equal(authenticatedData.authenticated, true);
+  assert.equal("trackStock" in authenticatedData.catalog[0].products[0], true);
 
   const saved = await handler(request("POST", { action: "save", settings: settings() }, { cookie: loggedIn.cookie }), { ip: "198.51.100.10" });
   assert.equal(saved.status, 200);

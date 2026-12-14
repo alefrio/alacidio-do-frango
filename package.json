@@ -4,12 +4,15 @@
   "private": true,
   "scripts": {
     "dev": "netlify dev",
-    "test": "node --test"
+    "test": "node --test",
+    "db:migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {
-    "@netlify/blobs": "^11.1.13"
+    "@netlify/blobs": "^11.1.13",
+    "pg": "8.23.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
     "netlify-cli": "^27.29.0"
   }
 }

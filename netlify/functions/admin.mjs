@@ -1,12 +1,20 @@
 import { createHmac, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { getStore as netlifyGetStore } from "@netlify/blobs";
+import {
+  DEFAULT_STORE_SETTINGS,
+  catalogForSettings,
+  cloneDefaultCatalog,
+  normalizeCatalog,
+  normalizeStoreSettings,
+  publicCatalog,
+  publicStoreSettings,
+} from "./_shared/catalog.mjs";
 
 export const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 export const RATE_WINDOW_MS = 15 * 60 * 1000;
 export const MAX_LOGIN_ATTEMPTS = 5;
 
 const COOKIE_NAME = "admin_session";
-const PRODUCT_IDS = ["inteiro", "temperado", "figado", "moela", "misturado"];
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PHOTO_BYTES = 450_000;
 
@@ -132,28 +140,55 @@ function normalizeSettings(input, current) {
   if (!validDate(input.fechadoEm)) throw new HttpError(400, "Data de fechamento inválida.");
   if (!isRecord(input.precos)) throw new HttpError(400, "Preços inválidos.");
 
-  const precos = {};
-  for (const id of PRODUCT_IDS) {
-    const value = input.precos[id];
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1_000_000) {
-      throw new HttpError(400, "Um ou mais preços são inválidos.");
-    }
-    precos[id] = Math.round(value * 100) / 100;
+  const previousCatalog = catalogForSettings(previous);
+  let catalogInput = input.catalog ?? previousCatalog;
+  if (input.catalog === undefined) {
+    catalogInput = previousCatalog.map((category) => ({
+      ...category,
+      products: category.products.map((product) => {
+        const value = input.precos[product.id];
+        if (value === undefined) return product;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1_000_000) {
+          throw new HttpError(400, "Um ou mais preços são inválidos.");
+        }
+        return { ...product, priceCents: Math.round(value * 100) };
+      }),
+    }));
   }
 
-  const fotos = { ...(isRecord(previous.fotos) ? previous.fotos : {}) };
+  let catalog;
+  let store;
+  try {
+    catalog = normalizeCatalog(catalogInput);
+    store = normalizeStoreSettings(input.store ?? previous.store ?? DEFAULT_STORE_SETTINGS);
+  } catch (error) {
+    throw new HttpError(400, error instanceof Error ? error.message : "Catálogo ou loja inválidos.");
+  }
+  const productIds = new Set(catalog.flatMap((category) => category.products.map((product) => product.id)));
+  if (Object.keys(input.precos).some((id) => !productIds.has(id))) {
+    throw new HttpError(400, "Há preços associados a produtos inexistentes.");
+  }
+  const precos = Object.fromEntries(catalog.flatMap((category) => category.products.map((product) => [
+    product.id,
+    product.priceCents / 100,
+  ])));
+
+  const fotos = Object.fromEntries(
+    Object.entries(isRecord(previous.fotos) ? previous.fotos : {})
+      .filter(([id]) => productIds.has(id)),
+  );
   if (input.fotos !== undefined) {
     if (!isRecord(input.fotos)) throw new HttpError(400, "Fotos inválidas.");
     for (const [id, value] of Object.entries(input.fotos)) {
-      if (!PRODUCT_IDS.includes(id)) throw new HttpError(400, "Produto de foto inválido.");
+      if (!productIds.has(id)) throw new HttpError(400, "Produto de foto inválido.");
       if (value === null) {
         delete fotos[id];
         continue;
       }
       if (typeof value !== "string"
         || value.length > MAX_PHOTO_BYTES
-        || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) {
-        throw new HttpError(400, "A foto deve ser JPEG válida e ter até 450 KB.");
+        || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+        throw new HttpError(400, "A foto deve ser JPEG, PNG ou WebP válida e ter até 450 KB.");
       }
       fotos[id] = value;
     }
@@ -166,6 +201,8 @@ function normalizeSettings(input, current) {
     precos,
     fotos,
     fechadoEm: input.fechadoEm,
+    catalog,
+    store,
   };
 }
 
@@ -201,6 +238,33 @@ function passwordMatches(attempt, expected) {
   return timingSafeEqual(actualHash, expectedHash);
 }
 
+export async function isAdminAuthenticated(request, {
+  securityStore,
+  env = process.env,
+  now = () => Date.now(),
+} = {}) {
+  if (!configured(env)) return false;
+  const session = verifySessionToken(cookieValue(request), env.ADMIN_SESSION_SECRET, now());
+  if (!session) return false;
+  const key = `session:${hmac(env.ADMIN_SESSION_SECRET, `sid:${session.sid}`)}`;
+  const stored = await securityStore.get(key, { type: "json", consistency: "strong" });
+  return stored?.expiresAt === session.exp && stored.expiresAt > now();
+}
+
+function publicSettings(settings) {
+  if (!settings) return null;
+  return {
+    pix: settings.pix,
+    pixNome: settings.pixNome,
+    zap: settings.zap,
+    precos: settings.precos,
+    fotos: settings.fotos,
+    fechadoEm: settings.fechadoEm,
+    catalog: publicCatalog(catalogForSettings(settings)),
+    store: publicStoreSettings(settings.store ?? DEFAULT_STORE_SETTINGS),
+  };
+}
+
 export function createAdminHandler({
   getStore = netlifyGetStore,
   env = process.env,
@@ -215,16 +279,15 @@ export function createAdminHandler({
 
       if (request.method === "GET" && url.searchParams.get("op") === "config") {
         const settings = await configStore.get("settings", { type: "json", consistency: "strong" });
-        let authenticated = false;
-        if (configured(env)) {
-          const session = verifySessionToken(cookieValue(request), env.ADMIN_SESSION_SECRET, now());
-          if (session) {
-            const key = `session:${hmac(env.ADMIN_SESSION_SECRET, `sid:${session.sid}`)}`;
-            const stored = await securityStore.get(key, { type: "json", consistency: "strong" });
-            authenticated = stored?.expiresAt === session.exp && stored.expiresAt > now();
-          }
-        }
-        return response({ settings, authenticated });
+        const authenticated = await isAdminAuthenticated(request, { securityStore, env, now });
+        const catalog = catalogForSettings(settings);
+        const store = settings?.store ?? DEFAULT_STORE_SETTINGS;
+        return response({
+          settings: authenticated ? settings : publicSettings(settings),
+          catalog: authenticated ? normalizeCatalog(catalog) : publicCatalog(catalog),
+          store: publicStoreSettings(store),
+          authenticated,
+        });
       }
 
       if (request.method !== "POST") {
@@ -286,23 +349,31 @@ export function createAdminHandler({
       }
       if (!configured(env)) return response({ error: "Autenticação do painel não configurada." }, 503);
 
-      const session = verifySessionToken(cookieValue(request), env.ADMIN_SESSION_SECRET, now());
-      if (!session) return response({ error: "Sessão inválida ou expirada." }, 401);
-      const sessionKey = `session:${hmac(env.ADMIN_SESSION_SECRET, `sid:${session.sid}`)}`;
-      const storedSession = await securityStore.get(sessionKey, { type: "json", consistency: "strong" });
-      if (!storedSession || storedSession.expiresAt !== session.exp || storedSession.expiresAt <= now()) {
+      if (!await isAdminAuthenticated(request, { securityStore, env, now })) {
         return response({ error: "Sessão inválida ou expirada." }, 401);
       }
 
       if (body.action === "logout") {
+        const session = verifySessionToken(cookieValue(request), env.ADMIN_SESSION_SECRET, now());
+        const sessionKey = `session:${hmac(env.ADMIN_SESSION_SECRET, `sid:${session.sid}`)}`;
         await securityStore.delete(sessionKey);
         return response({ ok: true }, 200, { "Set-Cookie": clearSessionCookie(request, env) });
       }
 
-      const current = await configStore.get("settings", { type: "json", consistency: "strong" });
+      const currentEntry = await configStore.getWithMetadata("settings", {
+        type: "json",
+        consistency: "strong",
+      });
+      const current = currentEntry?.data;
       const settings = normalizeSettings(body.settings, current);
-      await configStore.setJSON("settings", settings);
-      return response({ ok: true, settings });
+      const writeOptions = currentEntry?.etag
+        ? { onlyIfMatch: currentEntry.etag }
+        : { onlyIfNew: true };
+      const saved = await configStore.setJSON("settings", settings, writeOptions);
+      if (!saved.modified) {
+        return response({ error: "As configurações mudaram em outra sessão. Recarregue e tente novamente." }, 409);
+      }
+      return response({ ok: true, settings, catalog: publicCatalog(settings.catalog) });
     } catch (error) {
       if (error instanceof HttpError) return response({ error: error.message }, error.status);
       console.error("Admin function failed:", error instanceof Error ? error.message : "unknown error");
