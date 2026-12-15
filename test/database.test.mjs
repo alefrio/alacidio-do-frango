@@ -63,6 +63,35 @@ test("database TLS configuration rejects a missing CA", () => {
   );
 });
 
+test("CA PEM accepts LF, CRLF, escaped newlines, BOM, and surrounding whitespace", () => {
+  const certificate = validCa.trim();
+  const variants = [
+    certificate,
+    certificate.replace(/\r?\n/g, "\r\n"),
+    certificate.replace(/\r?\n/g, "\\n"),
+    certificate.replace(/\r?\n/g, "\\r\\n"),
+    ` \uFEFF  ${certificate}  \r\n`,
+  ];
+
+  for (const DATABASE_SSL_CA of variants) {
+    const options = createDatabasePoolOptions({
+      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA,
+    });
+    assert.equal(options.ssl.ca, certificate);
+  }
+});
+
+test("CA PEM accepts multiple valid CA certificates", () => {
+  const certificates = rootCertificates.slice(0, 2).map((certificate) => certificate.trim());
+  const options = createDatabasePoolOptions({
+    DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+    DATABASE_SSL_CA: certificates.join("\r\n \r\n"),
+  });
+
+  assert.equal(options.ssl.ca, certificates.join("\n"));
+});
+
 test("database TLS configuration rejects invalid or non-CA PEM", () => {
   for (const invalidCa of [
     "not a PEM certificate",
@@ -75,7 +104,8 @@ test("database TLS configuration rejects invalid or non-CA PEM", () => {
         DATABASE_SSL_CA: invalidCa,
       }),
       (error) => error instanceof DatabaseUnavailableError
-        && error.code === "DATABASE_CA_INVALID",
+        && error.code === "DATABASE_CA_INVALID"
+        && !error.message.includes(invalidCa),
     );
   }
 });
@@ -234,6 +264,46 @@ test("public order endpoint logs sanitized database diagnostics and does not rep
     "private-user",
     "private-password",
     "private-token",
+    "postgresql://",
+  ]) {
+    assert.equal(serializedLogs.includes(secret), false, `log leaked ${secret}`);
+  }
+});
+
+test("invalid CA diagnostics never log the certificate or connection credentials", async () => {
+  const logs = [];
+  const certificate = "-----BEGIN CERTIFICATE-----\nprivate-ca-content\n-----END CERTIFICATE-----";
+  const handler = createOrdersHandler({
+    env: {
+      DATABASE_URL: "postgresql://private-user:private-password@pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA: certificate,
+    },
+    logger: (...args) => logs.push(args),
+  });
+  const response = await handler(new Request("https://shop.example/.netlify/functions/orders", {
+    method: "POST",
+    headers: {
+      Origin: "https://shop.example",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      submissionKey: randomUUID(),
+      customerName: "Teste",
+      customerNote: "",
+      paymentMethod: "Pix",
+      items: [{ productId: "misturado", quantityMilli: 1000 }],
+    }),
+  }));
+  const result = await response.json();
+  const serializedLogs = JSON.stringify(logs);
+
+  assert.equal(response.status, 503);
+  assert.equal(result.code, "DATABASE_CA_INVALID");
+  assert.equal(logs.length, 1);
+  for (const secret of [
+    "private-ca-content",
+    "private-user",
+    "private-password",
     "postgresql://",
   ]) {
     assert.equal(serializedLogs.includes(secret), false, `log leaked ${secret}`);

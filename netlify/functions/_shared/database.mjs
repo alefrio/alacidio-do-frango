@@ -45,7 +45,13 @@ function databaseCaCertificate(env) {
     );
   }
 
-  const pem = configuredCa.replace(/\\n/g, "\n").trim();
+  const pem = configuredCa
+    .replace(/^\uFEFF/, "")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\n")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
   const remainder = pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "").trim();
   if (!certificates.length || remainder) {
