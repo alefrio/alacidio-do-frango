@@ -5,6 +5,7 @@ import test from "node:test";
 import pg from "pg";
 import { createOrdersHandler } from "../netlify/functions/orders.mjs";
 import {
+  allCertificatesAreCAs,
   createDatabasePoolOptions,
   databaseCaDiagnosticFields,
   databaseErrorLogFields,
@@ -51,7 +52,7 @@ test("a valid CA configures mandatory verified TLS and preserves URL connection 
   assert.equal(parsedUrl.pathname, "/store");
   assert.equal(parsedUrl.searchParams.get("application_name"), "orders");
   assert.deepEqual([...parsedUrl.searchParams.keys()], ["application_name"]);
-  assert.equal(client.connectionParameters.ssl.ca, validCa);
+  assert.equal(client.connectionParameters.ssl.ca === validCa, true);
   assert.equal(client.connectionParameters.ssl.rejectUnauthorized, true);
   assert.equal(client.connectionParameters.ssl.checkServerIdentity.name, "checkServerIdentity");
 });
@@ -64,6 +65,81 @@ test("database TLS configuration rejects a missing CA", () => {
     (error) => error instanceof DatabaseUnavailableError
       && error.code === "DATABASE_CA_NOT_CONFIGURED",
   );
+});
+
+test("valid strict Base64 CA takes priority over legacy PEM", () => {
+  const encoded = Buffer.from(validCa, "utf8").toString("base64");
+  const options = createDatabasePoolOptions({
+    DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+    DATABASE_SSL_CA_BASE64: encoded,
+    DATABASE_SSL_CA: "not a PEM certificate",
+  });
+
+  assert.equal(options.ssl.ca === validCa, true);
+  assert.equal(options.ssl.rejectUnauthorized, true);
+
+  const crlfPem = validCa.replace(/\n/g, "\r\n");
+  const crlfOptions = createDatabasePoolOptions({
+    DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+    DATABASE_SSL_CA_BASE64: Buffer.from(crlfPem, "utf8").toString("base64"),
+  });
+  assert.equal(crlfOptions.ssl.ca === crlfPem, true);
+});
+
+test("invalid configured Base64 is rejected instead of falling back to legacy PEM", () => {
+  for (const invalidBase64 of ["not*base64", "QQ==\n", "AB=="]) {
+    assert.throws(
+      () => createDatabasePoolOptions({
+        DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+        DATABASE_SSL_CA_BASE64: invalidBase64,
+        DATABASE_SSL_CA: validCa,
+      }),
+      (error) => error instanceof DatabaseUnavailableError
+        && error.code === "DATABASE_CA_BASE64_INVALID"
+        && error.databaseCaDiagnostic.validationStage === "base64_decode_failed",
+    );
+  }
+});
+
+test("Base64 rejects invalid UTF-8 and X.509 data", () => {
+  const invalidUtf8 = Buffer.from([0xff, 0xfe]).toString("base64");
+  assert.throws(
+    () => createDatabasePoolOptions({
+      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA_BASE64: invalidUtf8,
+    }),
+    (error) => error.code === "DATABASE_CA_UTF8_INVALID",
+  );
+
+  const invalidX509 = Buffer.from(
+    "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----",
+    "utf8",
+  ).toString("base64");
+  assert.throws(
+    () => createDatabasePoolOptions({
+      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA_BASE64: invalidX509,
+    }),
+    (error) => error instanceof DatabaseUnavailableError
+      && error.code === "DATABASE_CA_X509_INVALID",
+  );
+});
+
+test("Base64 PEM with a BOM is not silently modified", () => {
+  const encoded = Buffer.from(`\uFEFF${validCa}`, "utf8").toString("base64");
+  assert.throws(
+    () => createDatabasePoolOptions({
+      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA_BASE64: encoded,
+    }),
+    (error) => error.code === "DATABASE_CA_PEM_MALFORMED"
+      && error.databaseCaDiagnostic.hasBOM === true,
+  );
+});
+
+test("certificates without the CA flag are rejected", () => {
+  assert.equal(allCertificatesAreCAs([{ ca: true }, { ca: true }]), true);
+  assert.equal(allCertificatesAreCAs([{ ca: true }, { ca: false }]), false);
 });
 
 test("CA PEM accepts LF, CRLF, escaped newlines, BOM, and surrounding whitespace", () => {
@@ -81,7 +157,7 @@ test("CA PEM accepts LF, CRLF, escaped newlines, BOM, and surrounding whitespace
       DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
       DATABASE_SSL_CA,
     });
-    assert.equal(options.ssl.ca, certificate);
+    assert.equal(options.ssl.ca === certificate, true);
   }
 });
 
@@ -93,6 +169,7 @@ test("CA normalizer and diagnostics report formatting without exposing the PEM",
   assert.equal(normalized, validCa);
   assert.deepEqual(Object.keys(fields), [
     "length",
+    "source",
     "hasBeginCertificate",
     "hasEndCertificate",
     "blockCount",
@@ -118,7 +195,7 @@ test("CA PEM accepts multiple valid CA certificates", () => {
     DATABASE_SSL_CA: certificates.join("\r\n \r\n"),
   });
 
-  assert.equal(options.ssl.ca, certificates.join("\n"));
+  assert.equal(options.ssl.ca === certificates.join("\n"), true);
 });
 
 test("database TLS diagnostics distinguish malformed PEM and invalid X.509", () => {
@@ -154,10 +231,12 @@ test("valid CA diagnostics expose status and count without certificate or connec
   const logs = [];
   const originalInfo = console.info;
   console.info = (...args) => logs.push(args);
+  const encoded = Buffer.from(validCa, "utf8").toString("base64");
   try {
     getDatabase({
       DATABASE_URL: "postgresql://private-user:private-password@pooler.supabase.com:6543/postgres",
-      DATABASE_SSL_CA: validCa,
+      DATABASE_SSL_CA_BASE64: encoded,
+      DATABASE_SSL_CA: "ignored legacy value",
     });
   } finally {
     console.info = originalInfo;
@@ -167,10 +246,11 @@ test("valid CA diagnostics expose status and count without certificate or connec
   assert.equal(logs.length, 1);
   assert.deepEqual(logs[0], [
     "Database CA validation",
-    databaseCaDiagnosticFields(validCa, 1, "ca_valid"),
+    databaseCaDiagnosticFields(encoded, 1, "ca_valid", "base64", validCa),
   ]);
   for (const secret of [
     "BEGIN CERTIFICATE",
+    encoded,
     "private-user",
     "private-password",
     "postgresql://",
@@ -342,10 +422,12 @@ test("public order endpoint logs sanitized database diagnostics and does not rep
 test("invalid CA diagnostics never log the certificate or connection credentials", async () => {
   const logs = [];
   const certificate = "-----BEGIN CERTIFICATE-----\nprivate-ca-content\n-----END CERTIFICATE-----";
+  const encodedCertificate = Buffer.from(certificate, "utf8").toString("base64");
   const handler = createOrdersHandler({
     env: {
       DATABASE_URL: "postgresql://private-user:private-password@pooler.supabase.com:6543/postgres",
-      DATABASE_SSL_CA: certificate,
+      DATABASE_SSL_CA_BASE64: encodedCertificate,
+      DATABASE_SSL_CA: validCa,
     },
     logger: (...args) => logs.push(args),
   });
@@ -371,6 +453,7 @@ test("invalid CA diagnostics never log the certificate or connection credentials
   assert.equal(logs.length, 1);
   for (const secret of [
     "private-ca-content",
+    encodedCertificate,
     "private-user",
     "private-password",
     "postgresql://",

@@ -50,23 +50,33 @@ if (original !== undefined) {
     }
   });
 
-  let poolValidation;
-  try {
-    const options = createDatabasePoolOptions({
-      DATABASE_URL: "postgresql://diagnostic.invalid:5432/postgres",
-      DATABASE_SSL_CA: original,
-    });
-    poolValidation = {
-      accepted: true,
-      rejectUnauthorized: options.ssl.rejectUnauthorized,
-      hostnameVerifierConfigured: typeof options.ssl.checkServerIdentity === "function",
-    };
-  } catch (error) {
-    poolValidation = {
-      accepted: false,
-      failureCode: typeof error?.code === "string" ? error.code : "UNKNOWN",
-    };
-  }
+  const validatePoolOptions = (caEnv) => {
+    try {
+      const options = createDatabasePoolOptions({
+        DATABASE_URL: "postgresql://diagnostic.invalid:5432/postgres",
+        ...caEnv,
+      });
+      return {
+        accepted: true,
+        rejectUnauthorized: options.ssl.rejectUnauthorized,
+        hostnameVerifierConfigured: typeof options.ssl.checkServerIdentity === "function",
+      };
+    } catch (error) {
+      return {
+        accepted: false,
+        failureCode: typeof error?.code === "string" ? error.code : "UNKNOWN",
+      };
+    }
+  };
+  const encoded = Buffer.from(original, "utf8").toString("base64");
+  const poolValidation = {
+    legacyPem: validatePoolOptions({ DATABASE_SSL_CA: original }),
+    base64: validatePoolOptions({ DATABASE_SSL_CA_BASE64: encoded }),
+    base64Priority: validatePoolOptions({
+      DATABASE_SSL_CA_BASE64: encoded,
+      DATABASE_SSL_CA: "ignored legacy fallback",
+    }),
+  };
 
   console.log(JSON.stringify({
     fileName: basename(filePath),
