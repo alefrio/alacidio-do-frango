@@ -12,6 +12,28 @@ export class DatabaseUnavailableError extends Error {
   }
 }
 
+function safeLogValue(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_.:-]{1,64}$/.test(value)) return null;
+  return value;
+}
+
+export function databaseErrorLogFields(error) {
+  const message = typeof error?.message === "string" ? error.message : "unknown error";
+  const sanitizedMessage = message
+    .replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]+/gi, "[URI_REDACTED]")
+    .replace(/\b(?:DATABASE_URL|connectionString|password|passwd|pwd|user|username|role|token|access[_-]?token|refresh[_-]?token|secret|authorization)\b\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "[REDACTED]")
+    .replace(/\b(?:for\s+)?(?:user|role)\s+["'][^"']+["']/gi, "user [REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[TOKEN_REDACTED]");
+
+  return {
+    name: safeLogValue(error?.name),
+    code: safeLogValue(error?.code),
+    causeCode: safeLogValue(error?.cause?.code),
+    message: sanitizedMessage,
+  };
+}
+
 export function createDatabasePoolOptions(env = process.env) {
   const configuredUrl = env?.DATABASE_URL;
   if (typeof configuredUrl !== "string" || !configuredUrl.trim()) {
@@ -82,6 +104,7 @@ export function databaseFailure(error) {
   let cause = error;
   while (cause && !cause.code && cause.cause) cause = cause.cause;
   const code = typeof cause?.code === "string" ? cause.code : "";
+  const message = typeof cause?.message === "string" ? cause.message : "";
 
   if (["28P01", "28000"].includes(code)) {
     return new DatabaseUnavailableError(
@@ -107,12 +130,45 @@ export function databaseFailure(error) {
       "O usuário de DATABASE_URL não tem permissão para acessar as tabelas administrativas.",
     );
   }
+  if (/^(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|ENODATA)$/.test(code)
+    || /getaddrinfo.*(?:not found|temporary failure)|could not translate host name|name or service not known/i.test(message)) {
+    return new DatabaseUnavailableError(
+      "DATABASE_DNS_FAILED",
+      "Não foi possível resolver o endereço DNS do PostgreSQL. Confira o host e o DNS configurados.",
+    );
+  }
+  if (code === "ETIMEDOUT" || code === "ERR_SOCKET_CONNECTION_TIMEOUT"
+    || /timed?\s*out|timeout expired/i.test(message)) {
+    return new DatabaseUnavailableError(
+      "DATABASE_TIMEOUT",
+      "A conexão com o PostgreSQL excedeu o tempo limite.",
+    );
+  }
+  if (code === "ECONNREFUSED" || /connection refused/i.test(message)) {
+    return new DatabaseUnavailableError(
+      "DATABASE_CONNECTION_REFUSED",
+      "O host do PostgreSQL recusou a conexão na porta configurada.",
+    );
+  }
+  if (/^(?:ERR_TLS|ERR_SSL|CERT_|SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZERO)/.test(code)
+    || /\b(?:tls|ssl|certificate)\b/i.test(message)) {
+    return new DatabaseUnavailableError(
+      "DATABASE_TLS_FAILED",
+      "A negociação ou validação TLS com o PostgreSQL falhou.",
+    );
+  }
+  if (["53300", "57P01", "57P02", "57P03", "57P04", "08004"].includes(code)
+    || /database system is (?:starting up|shutting down)|too many connections|server is unavailable/i.test(message)) {
+    return new DatabaseUnavailableError(
+      "DATABASE_UNAVAILABLE",
+      "O PostgreSQL está indisponível no momento ou sem conexões disponíveis.",
+    );
+  }
   if (code.startsWith("08")
-    || ["53300", "57P01", "57P03"].includes(code)
-    || /^(?:ECONN|ETIMEDOUT|EHOST|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ERR_TLS|ERR_SSL|CERT_|SELF_SIGNED|UNABLE_TO_VERIFY|DEPTH_ZERO)/.test(code)) {
+    || /^(?:ECONN|EHOST|ENETUNREACH)/.test(code)) {
     return new DatabaseUnavailableError(
       "DATABASE_CONNECTION_FAILED",
-      "Não foi possível conectar ao PostgreSQL. Confira host, porta, TLS e disponibilidade do Supabase.",
+      "Não foi possível estabelecer uma conexão com o PostgreSQL.",
     );
   }
   return null;
@@ -129,10 +185,6 @@ export async function inTransaction(database, work) {
     try {
       await client.query("ROLLBACK");
     } catch (rollbackError) {
-      console.error(
-        "Database rollback failed:",
-        rollbackError instanceof Error ? rollbackError.message : "unknown error",
-      );
       throw new AggregateError([error, rollbackError], "Transaction failed and rollback could not complete.", {
         cause: error,
       });

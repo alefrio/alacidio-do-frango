@@ -4,6 +4,7 @@ import test from "node:test";
 import { createOrdersHandler } from "../netlify/functions/orders.mjs";
 import {
   createDatabasePoolOptions,
+  databaseErrorLogFields,
   databaseFailure,
   DatabaseUnavailableError,
 } from "../netlify/functions/_shared/database.mjs";
@@ -55,13 +56,63 @@ test("database failures are reported without exposing connection details", () =>
   );
   assert.equal(
     databaseFailure(Object.assign(new Error("unreachable"), { code: "ECONNREFUSED" })).code,
-    "DATABASE_CONNECTION_FAILED",
+    "DATABASE_CONNECTION_REFUSED",
   );
   assert.equal(databaseFailure(new Error("application validation failed")), null);
 });
 
+test("database failure categories distinguish DNS, timeout, refusal, TLS, and unavailable servers", () => {
+  const failures = [
+    ["ENOTFOUND", "DATABASE_DNS_FAILED"],
+    ["ETIMEDOUT", "DATABASE_TIMEOUT"],
+    ["ECONNREFUSED", "DATABASE_CONNECTION_REFUSED"],
+    ["ERR_TLS_CERT_ALTNAME_INVALID", "DATABASE_TLS_FAILED"],
+    ["57P03", "DATABASE_UNAVAILABLE"],
+  ];
+
+  for (const [code, expectedCode] of failures) {
+    assert.equal(databaseFailure(Object.assign(new Error("technical failure"), { code })).code, expectedCode);
+  }
+});
+
+test("database error log fields redact URLs, credentials, bearer tokens, and JWTs", () => {
+  const error = Object.assign(new Error([
+    "connect ECONNREFUSED",
+    "postgresql://db-user:db-password@db.example:5432/store?token=url-token",
+    "DATABASE_URL=postgresql://another-user:another-password@other.example/store",
+    "password=plain-password",
+    'password authentication failed for user "private-role"',
+    "Bearer bearer-token",
+    "eyJhbGci.eyJzdWIi.signature",
+  ].join(" ")), {
+    code: "ECONNREFUSED",
+    cause: Object.assign(new Error("nested failure"), { code: "EAI_AGAIN" }),
+  });
+  const fields = databaseErrorLogFields(error);
+  const serialized = JSON.stringify(fields);
+
+  assert.deepEqual(Object.keys(fields), ["name", "code", "causeCode", "message"]);
+  assert.equal(fields.name, "Error");
+  assert.equal(fields.code, "ECONNREFUSED");
+  assert.equal(fields.causeCode, "EAI_AGAIN");
+  assert.match(fields.message, /ECONNREFUSED/);
+  for (const secret of [
+    "db-user",
+    "db-password",
+    "url-token",
+    "another-user",
+    "another-password",
+    "plain-password",
+    "private-role",
+    "bearer-token",
+    "eyJhbGci",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `log leaked ${secret}`);
+  }
+});
+
 test("public order endpoint reports missing DATABASE_URL before registering an order", async () => {
-  const handler = createOrdersHandler({ env: {} });
+  const handler = createOrdersHandler({ env: {}, logger: () => {} });
   const response = await handler(new Request("https://shop.example/.netlify/functions/orders", {
     method: "POST",
     headers: {
@@ -82,4 +133,57 @@ test("public order endpoint reports missing DATABASE_URL before registering an o
   assert.equal(result.code, "DATABASE_NOT_CONFIGURED");
   assert.match(result.error, /escopo Functions/i);
   assert.equal("orderNumber" in result, false);
+});
+
+test("public order endpoint logs sanitized database diagnostics and does not report an order number", async () => {
+  const logs = [];
+  const databaseError = Object.assign(new Error(
+    "connect ECONNREFUSED postgresql://db-user:db-password@db.example/store token=private-token",
+  ), {
+    code: "ECONNREFUSED",
+    cause: Object.assign(new Error("nested network failure"), { code: "EAI_AGAIN" }),
+  });
+  const handler = createOrdersHandler({
+    env: { DATABASE_URL: "postgresql://private-user:private-password@private.example/store" },
+    getDatabaseFn: () => ({
+      query: async () => {
+        throw databaseError;
+      },
+    }),
+    logger: (...args) => logs.push(args),
+  });
+  const response = await handler(new Request("https://shop.example/.netlify/functions/orders", {
+    method: "POST",
+    headers: {
+      Origin: "https://shop.example",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      submissionKey: randomUUID(),
+      customerName: "Teste",
+      customerNote: "",
+      paymentMethod: "Pix",
+      items: [{ productId: "misturado", quantityMilli: 1000 }],
+    }),
+  }));
+  const result = await response.json();
+  const serializedLogs = JSON.stringify(logs);
+
+  assert.equal(response.status, 503);
+  assert.equal(result.code, "DATABASE_CONNECTION_REFUSED");
+  assert.equal("orderNumber" in result, false);
+  assert.equal(logs.length, 1);
+  assert.deepEqual(Object.keys(logs[0][1]), ["name", "code", "causeCode", "message"]);
+  assert.equal(logs[0][1].code, "ECONNREFUSED");
+  assert.equal(logs[0][1].causeCode, "EAI_AGAIN");
+  for (const secret of [
+    "db-user",
+    "db-password",
+    "private-user",
+    "private-password",
+    "private-token",
+    "postgresql://",
+  ]) {
+    assert.equal(serializedLogs.includes(secret), false, `log leaked ${secret}`);
+  }
 });

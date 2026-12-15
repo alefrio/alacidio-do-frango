@@ -1,7 +1,12 @@
 import { getStore as netlifyGetStore } from "@netlify/blobs";
 import { createHash } from "node:crypto";
 import { catalogForSettings, DEFAULT_STORE_SETTINGS } from "./_shared/catalog.mjs";
-import { databaseFailure, getDatabase, inTransaction } from "./_shared/database.mjs";
+import {
+  databaseErrorLogFields,
+  databaseFailure,
+  getDatabase,
+  inTransaction,
+} from "./_shared/database.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -154,6 +159,7 @@ export function createOrdersHandler({
   getDatabaseFn = getDatabase,
   getStore = netlifyGetStore,
   env = process.env,
+  logger = console.error,
 } = {}) {
   return async function ordersHandler(request) {
     try {
@@ -291,6 +297,7 @@ export function createOrdersHandler({
       }
       const databaseError = databaseFailure(error);
       if (databaseError) {
+        logger("Order database failure", databaseErrorLogFields(error));
         return response({ error: databaseError.message, code: databaseError.code }, databaseError.status);
       }
       console.error(
