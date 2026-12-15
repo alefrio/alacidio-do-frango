@@ -41,7 +41,7 @@ O painel fica em `/admin`. Em ambiente local, use `npm run dev` para executar o 
 
 ## PostgreSQL
 
-Configure um banco PostgreSQL gerenciado e defina `DATABASE_URL` e `DATABASE_SSL_CA_BASE64` no Netlify e no ambiente local. A variável contém o arquivo PEM oficial codificado em Base64 numa única linha. `DATABASE_SSL_CA` continua disponível como fallback legado, mas `DATABASE_SSL_CA_BASE64` tem prioridade sempre que estiver definida. A decodificação Base64 e o UTF-8 são estritos; conteúdo inválido é rejeitado sem correções silenciosas.
+Configure um banco PostgreSQL gerenciado e defina `DATABASE_URL` e `DATABASE_SSL_CA_BASE64` no Netlify e no ambiente local. A variável contém o arquivo PEM oficial codificado em Base64 numa única linha, sem espaços nem aspas externas. `DATABASE_SSL_CA` continua disponível como fallback legado, mas `DATABASE_SSL_CA_BASE64` tem prioridade sempre que estiver definida. A decodificação Base64 e o UTF-8 são estritos; conteúdo inválido é rejeitado sem correções silenciosas.
 
 Para o Netlify, use a URI **Transaction pooler** do Supabase (porta `6543`) nas Functions; o cliente usa consultas sem prepared statements nomeadas, compatíveis com esse modo, e exige TLS com validação da CA e do hostname. Os parâmetros SSL da URL são removidos para impedir que sobrescrevam essa política. Para executar migrations, prefira a conexão direta ou o pooler de sessão, conforme a recomendação do Supabase; o runner usa as mesmas opções TLS.
 

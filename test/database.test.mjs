@@ -7,6 +7,7 @@ import { createOrdersHandler } from "../netlify/functions/orders.mjs";
 import {
   allCertificatesAreCAs,
   createDatabasePoolOptions,
+  databaseCaBase64DiagnosticFields,
   databaseCaDiagnosticFields,
   databaseErrorLogFields,
   databaseFailure,
@@ -68,6 +69,7 @@ test("database TLS configuration rejects a missing CA", () => {
 });
 
 test("valid strict Base64 CA takes priority over legacy PEM", () => {
+  // Buffer's canonical Base64 output matches Convert.ToBase64String(byte[]) on Windows.
   const encoded = Buffer.from(validCa, "utf8").toString("base64");
   const options = createDatabasePoolOptions({
     DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
@@ -96,7 +98,37 @@ test("invalid configured Base64 is rejected instead of falling back to legacy PE
       }),
       (error) => error instanceof DatabaseUnavailableError
         && error.code === "DATABASE_CA_BASE64_INVALID"
-        && error.databaseCaDiagnostic.validationStage === "base64_decode_failed",
+        && error.databaseCaDiagnostic.structuralBase64Valid === false
+        && error.databaseCaDiagnostic.utf8DecodeValid === null
+        && error.databaseCaDiagnostic.x509ValidationResult === "not_attempted",
+    );
+  }
+});
+
+test("Base64 diagnostics identify whitespace, newlines, and surrounding quotes without accepting them", () => {
+  const encoded = Buffer.from(validCa, "utf8").toString("base64");
+  const invalidInputs = [
+    { value: ` ${encoded} `, newlines: 0, quotes: false },
+    { value: `"${encoded}"`, newlines: 0, quotes: true },
+    { value: `${encoded.slice(0, 100)}\r\n${encoded.slice(100)}`, newlines: 1, quotes: false },
+  ];
+
+  for (const { value, newlines, quotes } of invalidInputs) {
+    assert.throws(
+      () => createDatabasePoolOptions({
+        DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+        DATABASE_SSL_CA_BASE64: value,
+      }),
+      (error) => {
+        const diagnostic = error.databaseCaDiagnostic;
+        return error.code === "DATABASE_CA_BASE64_INVALID"
+          && diagnostic.receivedLength === value.length
+          && diagnostic.trimmedLength === value.trim().length
+          && diagnostic.invalidCharacterPresent
+          && diagnostic.newlineCount === newlines
+          && diagnostic.surroundingQuotesPresent === quotes
+          && diagnostic.structuralBase64Valid === false;
+      },
     );
   }
 });
@@ -108,7 +140,10 @@ test("Base64 rejects invalid UTF-8 and X.509 data", () => {
       DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
       DATABASE_SSL_CA_BASE64: invalidUtf8,
     }),
-    (error) => error.code === "DATABASE_CA_UTF8_INVALID",
+    (error) => error.code === "DATABASE_CA_UTF8_INVALID"
+      && error.databaseCaDiagnostic.structuralBase64Valid === true
+      && error.databaseCaDiagnostic.utf8DecodeValid === false
+      && error.databaseCaDiagnostic.x509ValidationResult === "not_attempted",
   );
 
   const invalidX509 = Buffer.from(
@@ -121,7 +156,10 @@ test("Base64 rejects invalid UTF-8 and X.509 data", () => {
       DATABASE_SSL_CA_BASE64: invalidX509,
     }),
     (error) => error instanceof DatabaseUnavailableError
-      && error.code === "DATABASE_CA_X509_INVALID",
+      && error.code === "DATABASE_CA_X509_INVALID"
+      && error.databaseCaDiagnostic.structuralBase64Valid === true
+      && error.databaseCaDiagnostic.utf8DecodeValid === true
+      && error.databaseCaDiagnostic.x509ValidationResult === "invalid",
   );
 });
 
@@ -133,7 +171,9 @@ test("Base64 PEM with a BOM is not silently modified", () => {
       DATABASE_SSL_CA_BASE64: encoded,
     }),
     (error) => error.code === "DATABASE_CA_PEM_MALFORMED"
-      && error.databaseCaDiagnostic.hasBOM === true,
+      && error.databaseCaDiagnostic.structuralBase64Valid === true
+      && error.databaseCaDiagnostic.utf8DecodeValid === true
+      && error.databaseCaDiagnostic.x509ValidationResult === "not_attempted",
   );
 });
 
@@ -246,7 +286,21 @@ test("valid CA diagnostics expose status and count without certificate or connec
   assert.equal(logs.length, 1);
   assert.deepEqual(logs[0], [
     "Database CA validation",
-    databaseCaDiagnosticFields(encoded, 1, "ca_valid", "base64", validCa),
+    databaseCaBase64DiagnosticFields(encoded, {
+      structuralBase64Valid: true,
+      utf8DecodeValid: true,
+      x509ValidationResult: "valid_ca",
+    }),
+  ]);
+  assert.deepEqual(Object.keys(logs[0][1]), [
+    "receivedLength",
+    "trimmedLength",
+    "invalidCharacterPresent",
+    "newlineCount",
+    "surroundingQuotesPresent",
+    "structuralBase64Valid",
+    "utf8DecodeValid",
+    "x509ValidationResult",
   ]);
   for (const secret of [
     "BEGIN CERTIFICATE",

@@ -81,49 +81,57 @@ export function databaseCaDiagnosticFields(
   };
 }
 
-function caValidationError(code, message, value, blockCount, stage, source, inspectedValue) {
-  return new DatabaseUnavailableError(
-    code,
-    message,
-    databaseCaDiagnosticFields(value, blockCount, stage, source, inspectedValue),
-  );
+export function databaseCaBase64DiagnosticFields(value, {
+  structuralBase64Valid = false,
+  utf8DecodeValid = null,
+  x509ValidationResult = "not_attempted",
+} = {}) {
+  const received = typeof value === "string" ? value : "";
+  const trimmed = received.trim();
+  const startsWithQuote = trimmed.startsWith("\"") || trimmed.startsWith("'");
+  const endsWithQuote = trimmed.endsWith("\"") || trimmed.endsWith("'");
+
+  return {
+    receivedLength: received.length,
+    trimmedLength: trimmed.length,
+    invalidCharacterPresent: /[^A-Za-z0-9+/=]/.test(received),
+    newlineCount: (received.match(/\r\n|\r|\n/g) || []).length,
+    surroundingQuotesPresent: startsWithQuote || endsWithQuote,
+    structuralBase64Valid,
+    utf8DecodeValid,
+    x509ValidationResult,
+  };
 }
 
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 function decodeDatabaseCaBase64(value) {
-  const strictBase64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-  if (typeof value !== "string" || !value || !strictBase64.test(value)) {
-    throw caValidationError(
+  const hasValidShape = typeof value === "string" && value.length > 0 && STRICT_BASE64.test(value);
+  let bytes;
+  const structuralBase64Valid = hasValidShape
+    && (bytes = Buffer.from(value, "base64")).toString("base64") === value;
+  if (!structuralBase64Valid) {
+    throw new DatabaseUnavailableError(
       "DATABASE_CA_BASE64_INVALID",
       "DATABASE_SSL_CA_BASE64 não contém Base64 válido em uma única linha.",
-      value,
-      0,
-      "base64_decode_failed",
-      "base64",
-    );
-  }
-
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) {
-    throw caValidationError(
-      "DATABASE_CA_BASE64_INVALID",
-      "DATABASE_SSL_CA_BASE64 não contém Base64 canônico válido.",
-      value,
-      0,
-      "base64_decode_failed",
-      "base64",
+      databaseCaBase64DiagnosticFields(value),
     );
   }
 
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return {
+      pem: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+      structuralBase64Valid: true,
+      utf8DecodeValid: true,
+    };
   } catch {
-    throw caValidationError(
+    throw new DatabaseUnavailableError(
       "DATABASE_CA_UTF8_INVALID",
       "DATABASE_SSL_CA_BASE64 não decodifica para texto UTF-8 válido.",
-      value,
-      0,
-      "utf8_decode_failed",
-      "base64",
+      databaseCaBase64DiagnosticFields(value, {
+        structuralBase64Valid: true,
+        utf8DecodeValid: false,
+      }),
     );
   }
 }
@@ -139,30 +147,33 @@ function databaseCaCertificate(env) {
   const source = hasBase64 ? "base64" : "pem";
   const configuredValue = hasBase64 ? configuredBase64 : configuredPem;
   if (!hasBase64 && (typeof configuredPem !== "string" || !configuredPem.trim())) {
-    throw caValidationError(
+    throw new DatabaseUnavailableError(
       "DATABASE_CA_NOT_CONFIGURED",
       "Configure DATABASE_SSL_CA_BASE64 ou, para compatibilidade, DATABASE_SSL_CA.",
-      configuredValue,
-      0,
-      "variable_missing",
-      "none",
+      databaseCaBase64DiagnosticFields(configuredValue),
     );
   }
 
-  const pem = hasBase64
-    ? decodeDatabaseCaBase64(configuredBase64)
-    : normalizeDatabaseCaPem(configuredPem);
+  const decoded = hasBase64 ? decodeDatabaseCaBase64(configuredBase64) : null;
+  const pem = hasBase64 ? decoded.pem : normalizeDatabaseCaPem(configuredPem);
+  const validationError = (code, message, blockCount, stage, x509ValidationResult) => {
+    const diagnostic = hasBase64
+      ? databaseCaBase64DiagnosticFields(configuredBase64, {
+        ...decoded,
+        x509ValidationResult,
+      })
+      : databaseCaDiagnosticFields(configuredPem, blockCount, stage, source, pem);
+    return new DatabaseUnavailableError(code, message, diagnostic);
+  };
   const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
   const remainder = pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "");
   if (!certificates.length || !/^[\t\r\n ]*$/.test(remainder)) {
-    throw caValidationError(
+    throw validationError(
       "DATABASE_CA_PEM_MALFORMED",
       "A CA configurada precisa conter blocos PEM completos, sem conteúdo adicional.",
-      configuredValue,
       certificates.length,
       "pem_block_extraction_failed",
-      source,
-      pem,
+      "not_attempted",
     );
   }
 
@@ -170,25 +181,21 @@ function databaseCaCertificate(env) {
   try {
     parsedCertificates = certificates.map((certificate) => new X509Certificate(certificate));
   } catch {
-    throw caValidationError(
+    throw validationError(
       "DATABASE_CA_X509_INVALID",
       "Um bloco PEM da CA configurada não pode ser interpretado como certificado X.509.",
-      configuredValue,
       certificates.length,
       "x509_parse_failed",
-      source,
-      pem,
+      "invalid",
     );
   }
   if (!allCertificatesAreCAs(parsedCertificates)) {
-    throw caValidationError(
+    throw validationError(
       "DATABASE_CA_NOT_CA",
       "A CA configurada contém um certificado X.509 que não é uma autoridade certificadora.",
-      configuredValue,
       certificates.length,
       "x509_parsed_not_ca",
-      source,
-      pem,
+      "not_ca",
     );
   }
 
@@ -249,17 +256,21 @@ export function createDatabasePoolOptions(env = process.env) {
 export function getDatabase(env = process.env) {
   const options = createDatabasePoolOptions(env);
   if (!pool) {
-    console.info("Database CA validation", {
-      ...databaseCaDiagnosticFields(
-        env?.DATABASE_SSL_CA_BASE64 !== undefined
-          ? env.DATABASE_SSL_CA_BASE64
-          : env?.DATABASE_SSL_CA,
+    const base64Configured = env?.DATABASE_SSL_CA_BASE64 !== undefined;
+    const diagnostic = base64Configured
+      ? databaseCaBase64DiagnosticFields(env.DATABASE_SSL_CA_BASE64, {
+        structuralBase64Valid: true,
+        utf8DecodeValid: true,
+        x509ValidationResult: "valid_ca",
+      })
+      : databaseCaDiagnosticFields(
+        env?.DATABASE_SSL_CA,
         (options.ssl.ca.match(/-----BEGIN CERTIFICATE-----/g) || []).length,
         "ca_valid",
-        env?.DATABASE_SSL_CA_BASE64 !== undefined ? "base64" : "pem",
+        "pem",
         options.ssl.ca,
-      ),
-    });
+      );
+    console.info("Database CA validation", diagnostic);
     pool = new Pool(options);
   }
   return pool;
