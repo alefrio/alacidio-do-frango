@@ -1,4 +1,6 @@
 import pg from "pg";
+import { X509Certificate } from "node:crypto";
+import { checkServerIdentity } from "node:tls";
 
 const { Pool } = pg;
 let pool;
@@ -34,6 +36,39 @@ export function databaseErrorLogFields(error) {
   };
 }
 
+function databaseCaCertificate(env) {
+  const configuredCa = env?.DATABASE_SSL_CA;
+  if (typeof configuredCa !== "string" || !configuredCa.trim()) {
+    throw new DatabaseUnavailableError(
+      "DATABASE_CA_NOT_CONFIGURED",
+      "DATABASE_SSL_CA não foi definida. Configure o certificado CA oficial do Supabase em formato PEM.",
+    );
+  }
+
+  const pem = configuredCa.replace(/\\n/g, "\n").trim();
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
+  const remainder = pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "").trim();
+  if (!certificates.length || remainder) {
+    throw new DatabaseUnavailableError(
+      "DATABASE_CA_INVALID",
+      "DATABASE_SSL_CA não contém um certificado CA válido em formato PEM.",
+    );
+  }
+
+  try {
+    if (certificates.some((certificate) => !new X509Certificate(certificate).ca)) {
+      throw new Error("Certificate is not a CA.");
+    }
+  } catch {
+    throw new DatabaseUnavailableError(
+      "DATABASE_CA_INVALID",
+      "DATABASE_SSL_CA não contém um certificado CA válido em formato PEM.",
+    );
+  }
+
+  return certificates.join("\n");
+}
+
 export function createDatabasePoolOptions(env = process.env) {
   const configuredUrl = env?.DATABASE_URL;
   if (typeof configuredUrl !== "string" || !configuredUrl.trim()) {
@@ -64,27 +99,20 @@ export function createDatabasePoolOptions(env = process.env) {
     );
   }
 
-  const supabaseHost = url.hostname.endsWith(".supabase.com")
-    || url.hostname.endsWith(".supabase.co");
-  let ssl;
-  if (supabaseHost) {
-    const sslMode = url.searchParams.get("sslmode")?.toLowerCase();
-    const sslFlag = url.searchParams.get("ssl")?.toLowerCase();
-    if (["disable", "no-verify"].includes(sslMode) || ["0", "false", "no-verify"].includes(sslFlag)) {
-      throw new DatabaseUnavailableError(
-        "DATABASE_TLS_REQUIRED",
-        "A conexão com o Supabase precisa usar TLS com validação do certificado.",
-      );
+  const ca = databaseCaCertificate(env);
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.toLowerCase().startsWith("ssl") || key.toLowerCase() === "uselibpqcompat") {
+      url.searchParams.delete(key);
     }
-
-    url.searchParams.delete("sslmode");
-    url.searchParams.delete("ssl");
-    ssl = { rejectUnauthorized: true };
   }
 
   return {
     connectionString: url.toString(),
-    ...(ssl ? { ssl } : {}),
+    ssl: {
+      ca,
+      rejectUnauthorized: true,
+      checkServerIdentity,
+    },
     max: 2,
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 5_000,

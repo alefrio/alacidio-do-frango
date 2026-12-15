@@ -26,6 +26,7 @@ Crie um `.env` local (ignorado pelo Git) com:
 ADMIN_PASSWORD=<senha forte com pelo menos 16 caracteres>
 ADMIN_SESSION_SECRET=<segredo aleatório com pelo menos 32 bytes>
 DATABASE_URL=<URL de conexão PostgreSQL>
+DATABASE_SSL_CA=<certificado CA oficial do Supabase em PEM>
 ```
 
 Para gerar uma chave de sessão localmente sem adicioná-la ao projeto:
@@ -38,7 +39,7 @@ O painel fica em `/admin`. Em ambiente local, use `npm run dev` para executar o 
 
 ## PostgreSQL
 
-Configure um banco PostgreSQL gerenciado e defina `DATABASE_URL` como variável protegida no Netlify e no ambiente local. Para o Netlify, use a URI **Transaction pooler** do Supabase (porta `6543`) nas Functions; o cliente usa consultas sem prepared statements nomeadas, compatíveis com esse modo, e exige TLS com validação do certificado nos hosts Supabase. Para executar migrations, prefira a conexão direta ou o pooler de sessão, conforme a recomendação do Supabase.
+Configure um banco PostgreSQL gerenciado e defina `DATABASE_URL` e `DATABASE_SSL_CA` no Netlify e no ambiente local. Para o Netlify, use a URI **Transaction pooler** do Supabase (porta `6543`) nas Functions; o cliente usa consultas sem prepared statements nomeadas, compatíveis com esse modo, e exige TLS com validação da CA e do hostname. Os parâmetros SSL da URL são removidos para impedir que sobrescrevam essa política. Para executar migrations, prefira a conexão direta ou o pooler de sessão, conforme a recomendação do Supabase; o runner usa as mesmas opções TLS.
 
 Antes de ativar pedidos e módulos administrativos, aplique as migrations de forma explícita:
 
@@ -57,9 +58,14 @@ O `netlify.toml` publica a raiz do projeto (`publish = "."`) e usa `netlify/func
 - `ADMIN_PASSWORD`: senha forte do proprietário, com pelo menos 16 caracteres.
 - `ADMIN_SESSION_SECRET`: chave aleatória com pelo menos 32 bytes; não reutilize a senha.
 - `DATABASE_URL`: URL privada do PostgreSQL.
+- `DATABASE_SSL_CA`: conteúdo PEM do certificado CA raiz baixado nas configurações de SSL do projeto Supabase.
 
-`DATABASE_URL` precisa estar disponível no contexto de deploy correto e ter o escopo **Functions**. Variáveis declaradas somente em `netlify.toml` não são disponibilizadas às Functions. Depois de criar ou alterar uma variável, faça um novo deploy para que a Function receba o valor.
+No Supabase, abra o projeto correto, acesse **Database → Settings → SSL Configuration** e baixe o certificado pelo botão **Download Certificate**. Use somente esse arquivo oficial do Dashboard; copie o conteúdo PEM completo, incluindo `-----BEGIN CERTIFICATE-----` e `-----END CERTIFICATE-----`, para o valor de `DATABASE_SSL_CA`. Não use certificados de terceiros nem remova a validação TLS.
 
-As Functions leem `process.env.DATABASE_URL`. Ausência da variável, URL inválida, falha de autenticação/conexão e migration ausente retornam erros distintos e sem incluir a URL ou a senha na resposta.
+`DATABASE_URL` e `DATABASE_SSL_CA` precisam estar disponíveis no contexto de deploy correto e ter o escopo **Functions**. Cadastre ambas em **Site configuration → Environment variables** no Netlify; variáveis declaradas somente em `netlify.toml` não são disponibilizadas às Functions. Depois de criar ou alterar qualquer variável, faça um novo deploy para que a Function receba os valores.
+
+As Functions e `npm run db:migrate` leem `DATABASE_URL` e `DATABASE_SSL_CA`. URL ou CA ausente/inválida, falha de autenticação/conexão e migration ausente retornam erros distintos e sem incluir a URL ou a senha na resposta.
+
+Documentação oficial: [conectar ao PostgreSQL e validar SSL](https://supabase.com/docs/guides/database/connecting-to-postgres#ssl) e [configurações SSL do banco](https://supabase.com/dashboard/project/_/database/settings).
 
 O Netlify fornece o armazenamento de Blobs para as configurações e sessões. Não envie `.env` ou credenciais ao Git.

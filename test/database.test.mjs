@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { rootCertificates } from "node:tls";
 import test from "node:test";
+import pg from "pg";
 import { createOrdersHandler } from "../netlify/functions/orders.mjs";
 import {
   createDatabasePoolOptions,
@@ -8,6 +10,8 @@ import {
   databaseFailure,
   DatabaseUnavailableError,
 } from "../netlify/functions/_shared/database.mjs";
+
+const validCa = rootCertificates[0];
 
 test("database configuration distinguishes missing and invalid PostgreSQL URLs", () => {
   assert.throws(
@@ -27,20 +31,68 @@ test("database configuration distinguishes missing and invalid PostgreSQL URLs",
   );
 });
 
-test("Supabase pooler URLs require verified TLS and preserve their connection mode", () => {
+test("a valid CA configures mandatory verified TLS and preserves URL connection details", () => {
   const options = createDatabasePoolOptions({
-    DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres?sslmode=require",
+    DATABASE_URL: "postgresql://pool-user:p%40ss%3Aword@pooler.supabase.com:6543/store"
+      + "?sslmode=no-verify&ssl=0&sslrootcert=/unused/ca.pem&sslcert=/unused/client.pem"
+      + "&sslkey=/unused/client-key.pem&sslnegotiation=direct&uselibpqcompat=true&application_name=orders",
+    DATABASE_SSL_CA: validCa,
   });
-  assert.equal(new URL(options.connectionString).port, "6543");
-  assert.equal(new URL(options.connectionString).searchParams.has("sslmode"), false);
-  assert.deepEqual(options.ssl, { rejectUnauthorized: true });
+  const parsedUrl = new URL(options.connectionString);
+  const client = new pg.Client(options);
 
+  assert.equal(parsedUrl.hostname, "pooler.supabase.com");
+  assert.equal(parsedUrl.port, "6543");
+  assert.equal(parsedUrl.username, "pool-user");
+  assert.equal(decodeURIComponent(parsedUrl.password), "p@ss:word");
+  assert.equal(parsedUrl.pathname, "/store");
+  assert.equal(parsedUrl.searchParams.get("application_name"), "orders");
+  assert.deepEqual([...parsedUrl.searchParams.keys()], ["application_name"]);
+  assert.equal(client.connectionParameters.ssl.ca, validCa);
+  assert.equal(client.connectionParameters.ssl.rejectUnauthorized, true);
+  assert.equal(client.connectionParameters.ssl.checkServerIdentity.name, "checkServerIdentity");
+});
+
+test("database TLS configuration rejects a missing CA", () => {
   assert.throws(
     () => createDatabasePoolOptions({
-      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres?sslmode=disable",
+      DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
     }),
-    (error) => error.code === "DATABASE_TLS_REQUIRED",
+    (error) => error instanceof DatabaseUnavailableError
+      && error.code === "DATABASE_CA_NOT_CONFIGURED",
   );
+});
+
+test("database TLS configuration rejects invalid or non-CA PEM", () => {
+  for (const invalidCa of [
+    "not a PEM certificate",
+    "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----",
+    "-----BEGIN CERTIFICATE-----\nnot a CA\n-----END CERTIFICATE-----",
+  ]) {
+    assert.throws(
+      () => createDatabasePoolOptions({
+        DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
+        DATABASE_SSL_CA: invalidCa,
+      }),
+      (error) => error instanceof DatabaseUnavailableError
+        && error.code === "DATABASE_CA_INVALID",
+    );
+  }
+});
+
+test("TLS settings reject untrusted certificates and verify the database hostname", () => {
+  const options = createDatabasePoolOptions({
+    DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres?sslmode=disable",
+    DATABASE_SSL_CA: validCa,
+  });
+  const client = new pg.Client(options);
+
+  assert.equal(client.connectionParameters.ssl.rejectUnauthorized, true);
+  assert.equal(
+    client.connectionParameters.ssl.checkServerIdentity.name,
+    "checkServerIdentity",
+  );
+  assert.equal(new URL(options.connectionString).searchParams.has("sslmode"), false);
 });
 
 test("database failures are reported without exposing connection details", () => {
