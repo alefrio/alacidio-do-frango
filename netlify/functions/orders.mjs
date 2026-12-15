@@ -297,7 +297,11 @@ export function createOrdersHandler({
       }
       const databaseError = databaseFailure(error);
       if (databaseError) {
-        logger("Order database failure", databaseErrorLogFields(error));
+        if (error?.databaseCaDiagnostic) {
+          logger("Database CA validation", error.databaseCaDiagnostic);
+        } else {
+          logger("Order database failure", databaseErrorLogFields(error));
+        }
         return response({ error: databaseError.message, code: databaseError.code }, databaseError.status);
       }
       console.error(

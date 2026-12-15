@@ -6,11 +6,12 @@ const { Pool } = pg;
 let pool;
 
 export class DatabaseUnavailableError extends Error {
-  constructor(code, message) {
+  constructor(code, message, databaseCaDiagnostic) {
     super(message);
     this.name = "DatabaseUnavailableError";
     this.code = code;
     this.status = 503;
+    if (databaseCaDiagnostic) this.databaseCaDiagnostic = databaseCaDiagnostic;
   }
 }
 
@@ -36,28 +37,59 @@ export function databaseErrorLogFields(error) {
   };
 }
 
-function databaseCaCertificate(env) {
-  const configuredCa = env?.DATABASE_SSL_CA;
-  if (typeof configuredCa !== "string" || !configuredCa.trim()) {
-    throw new DatabaseUnavailableError(
-      "DATABASE_CA_NOT_CONFIGURED",
-      "DATABASE_SSL_CA não foi definida. Configure o certificado CA oficial do Supabase em formato PEM.",
-    );
-  }
-
-  const pem = configuredCa
+export function normalizeDatabaseCaPem(value) {
+  if (typeof value !== "string") return "";
+  return value
     .replace(/^\uFEFF/, "")
     .replace(/\\r\\n/g, "\n")
     .replace(/\\n/g, "\n")
     .replace(/\\r/g, "\n")
     .replace(/\r\n?/g, "\n")
     .trim();
+}
+
+export function databaseCaDiagnosticFields(value, blockCount, validationStage) {
+  const received = typeof value === "string" ? value : "";
+  const newlineTypes = [];
+  const actualWithoutCrlf = received.replace(/\r\n/g, "");
+  const escapedWithoutCrlf = received.replace(/\\r\\n/g, "");
+  if (received.includes("\r\n")) newlineTypes.push("CRLF");
+  if (actualWithoutCrlf.includes("\n")) newlineTypes.push("LF");
+  if (actualWithoutCrlf.includes("\r")) newlineTypes.push("CR");
+  if (received.includes("\\r\\n")) newlineTypes.push("escaped-CRLF");
+  if (escapedWithoutCrlf.includes("\\n")) newlineTypes.push("escaped-LF");
+  if (escapedWithoutCrlf.includes("\\r")) newlineTypes.push("escaped-CR");
+
+  return {
+    length: received.length,
+    hasBeginCertificate: received.includes("-----BEGIN CERTIFICATE-----"),
+    hasEndCertificate: received.includes("-----END CERTIFICATE-----"),
+    blockCount,
+    hasBOM: received.includes("\uFEFF"),
+    hasNonASCII: /[^\x00-\x7F]/.test(received),
+    newlineType: newlineTypes.length ? newlineTypes.join("+") : "none",
+    validationStage,
+  };
+}
+
+function databaseCaCertificate(env) {
+  const configuredCa = env?.DATABASE_SSL_CA;
+  if (typeof configuredCa !== "string" || !configuredCa.trim()) {
+    throw new DatabaseUnavailableError(
+      "DATABASE_CA_NOT_CONFIGURED",
+      "DATABASE_SSL_CA não foi definida. Configure o certificado CA oficial do Supabase em formato PEM.",
+      databaseCaDiagnosticFields(configuredCa, 0, "variable_missing"),
+    );
+  }
+
+  const pem = normalizeDatabaseCaPem(configuredCa);
   const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
   const remainder = pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "").trim();
   if (!certificates.length || remainder) {
     throw new DatabaseUnavailableError(
       "DATABASE_CA_PEM_MALFORMED",
       "DATABASE_SSL_CA precisa conter blocos PEM completos, sem conteúdo adicional.",
+      databaseCaDiagnosticFields(configuredCa, certificates.length, "pem_block_extraction_failed"),
     );
   }
 
@@ -68,12 +100,14 @@ function databaseCaCertificate(env) {
     throw new DatabaseUnavailableError(
       "DATABASE_CA_X509_INVALID",
       "Um bloco PEM de DATABASE_SSL_CA não pode ser interpretado como certificado X.509.",
+      databaseCaDiagnosticFields(configuredCa, certificates.length, "x509_parse_failed"),
     );
   }
   if (parsedCertificates.some((certificate) => !certificate.ca)) {
     throw new DatabaseUnavailableError(
       "DATABASE_CA_NOT_CA",
       "DATABASE_SSL_CA contém um certificado X.509 que não é uma autoridade certificadora.",
+      databaseCaDiagnosticFields(configuredCa, certificates.length, "x509_parsed_not_ca"),
     );
   }
 
@@ -135,8 +169,11 @@ export function getDatabase(env = process.env) {
   const options = createDatabasePoolOptions(env);
   if (!pool) {
     console.info("Database CA validation", {
-      status: "CA_VALID",
-      certificateCount: (options.ssl.ca.match(/-----BEGIN CERTIFICATE-----/g) || []).length,
+      ...databaseCaDiagnosticFields(
+        env?.DATABASE_SSL_CA,
+        (options.ssl.ca.match(/-----BEGIN CERTIFICATE-----/g) || []).length,
+        "ca_valid",
+      ),
     });
     pool = new Pool(options);
   }

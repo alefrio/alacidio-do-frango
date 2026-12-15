@@ -6,10 +6,12 @@ import pg from "pg";
 import { createOrdersHandler } from "../netlify/functions/orders.mjs";
 import {
   createDatabasePoolOptions,
+  databaseCaDiagnosticFields,
   databaseErrorLogFields,
   databaseFailure,
   DatabaseUnavailableError,
   getDatabase,
+  normalizeDatabaseCaPem,
 } from "../netlify/functions/_shared/database.mjs";
 
 const validCa = rootCertificates[0];
@@ -83,6 +85,32 @@ test("CA PEM accepts LF, CRLF, escaped newlines, BOM, and surrounding whitespace
   }
 });
 
+test("CA normalizer and diagnostics report formatting without exposing the PEM", () => {
+  const escapedCrlf = validCa.replace(/\r?\n/g, "\\r\\n");
+  const normalized = normalizeDatabaseCaPem(escapedCrlf);
+  const fields = databaseCaDiagnosticFields(escapedCrlf, 1, "x509_parse_failed");
+
+  assert.equal(normalized, validCa);
+  assert.deepEqual(Object.keys(fields), [
+    "length",
+    "hasBeginCertificate",
+    "hasEndCertificate",
+    "blockCount",
+    "hasBOM",
+    "hasNonASCII",
+    "newlineType",
+    "validationStage",
+  ]);
+  assert.equal(fields.hasBeginCertificate, true);
+  assert.equal(fields.hasEndCertificate, true);
+  assert.equal(fields.blockCount, 1);
+  assert.equal(fields.hasBOM, false);
+  assert.equal(fields.hasNonASCII, false);
+  assert.equal(fields.newlineType, "escaped-CRLF");
+  assert.equal(fields.validationStage, "x509_parse_failed");
+  assert.equal(JSON.stringify(fields).includes("BEGIN CERTIFICATE"), false);
+});
+
 test("CA PEM accepts multiple valid CA certificates", () => {
   const certificates = rootCertificates.slice(0, 2).map((certificate) => certificate.trim());
   const options = createDatabasePoolOptions({
@@ -95,12 +123,20 @@ test("CA PEM accepts multiple valid CA certificates", () => {
 
 test("database TLS diagnostics distinguish malformed PEM and invalid X.509", () => {
   const invalidCases = [
-    ["not a PEM certificate", "DATABASE_CA_PEM_MALFORMED"],
-    ["-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----", "DATABASE_CA_X509_INVALID"],
-    ["-----BEGIN CERTIFICATE-----\nnot a CA\n-----END CERTIFICATE-----", "DATABASE_CA_X509_INVALID"],
+    ["not a PEM certificate", "DATABASE_CA_PEM_MALFORMED", "pem_block_extraction_failed"],
+    [
+      "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----",
+      "DATABASE_CA_X509_INVALID",
+      "x509_parse_failed",
+    ],
+    [
+      "-----BEGIN CERTIFICATE-----\nnot a CA\n-----END CERTIFICATE-----",
+      "DATABASE_CA_X509_INVALID",
+      "x509_parse_failed",
+    ],
   ];
 
-  for (const [invalidCa, expectedCode] of invalidCases) {
+  for (const [invalidCa, expectedCode, expectedStage] of invalidCases) {
     assert.throws(
       () => createDatabasePoolOptions({
         DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
@@ -108,7 +144,8 @@ test("database TLS diagnostics distinguish malformed PEM and invalid X.509", () 
       }),
       (error) => error instanceof DatabaseUnavailableError
         && error.code === expectedCode
-        && !error.message.includes(invalidCa),
+        && !error.message.includes(invalidCa)
+        && error.databaseCaDiagnostic.validationStage === expectedStage,
     );
   }
 });
@@ -130,7 +167,7 @@ test("valid CA diagnostics expose status and count without certificate or connec
   assert.equal(logs.length, 1);
   assert.deepEqual(logs[0], [
     "Database CA validation",
-    { status: "CA_VALID", certificateCount: 1 },
+    databaseCaDiagnosticFields(validCa, 1, "ca_valid"),
   ]);
   for (const secret of [
     "BEGIN CERTIFICATE",
