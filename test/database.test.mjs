@@ -9,6 +9,7 @@ import {
   databaseErrorLogFields,
   databaseFailure,
   DatabaseUnavailableError,
+  getDatabase,
 } from "../netlify/functions/_shared/database.mjs";
 
 const validCa = rootCertificates[0];
@@ -92,21 +93,52 @@ test("CA PEM accepts multiple valid CA certificates", () => {
   assert.equal(options.ssl.ca, certificates.join("\n"));
 });
 
-test("database TLS configuration rejects invalid or non-CA PEM", () => {
-  for (const invalidCa of [
-    "not a PEM certificate",
-    "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----",
-    "-----BEGIN CERTIFICATE-----\nnot a CA\n-----END CERTIFICATE-----",
-  ]) {
+test("database TLS diagnostics distinguish malformed PEM and invalid X.509", () => {
+  const invalidCases = [
+    ["not a PEM certificate", "DATABASE_CA_PEM_MALFORMED"],
+    ["-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----", "DATABASE_CA_X509_INVALID"],
+    ["-----BEGIN CERTIFICATE-----\nnot a CA\n-----END CERTIFICATE-----", "DATABASE_CA_X509_INVALID"],
+  ];
+
+  for (const [invalidCa, expectedCode] of invalidCases) {
     assert.throws(
       () => createDatabasePoolOptions({
         DATABASE_URL: "postgresql://pooler.supabase.com:6543/postgres",
         DATABASE_SSL_CA: invalidCa,
       }),
       (error) => error instanceof DatabaseUnavailableError
-        && error.code === "DATABASE_CA_INVALID"
+        && error.code === expectedCode
         && !error.message.includes(invalidCa),
     );
+  }
+});
+
+test("valid CA diagnostics expose status and count without certificate or connection data", () => {
+  const logs = [];
+  const originalInfo = console.info;
+  console.info = (...args) => logs.push(args);
+  try {
+    getDatabase({
+      DATABASE_URL: "postgresql://private-user:private-password@pooler.supabase.com:6543/postgres",
+      DATABASE_SSL_CA: validCa,
+    });
+  } finally {
+    console.info = originalInfo;
+  }
+  const serializedLogs = JSON.stringify(logs);
+
+  assert.equal(logs.length, 1);
+  assert.deepEqual(logs[0], [
+    "Database CA validation",
+    { status: "CA_VALID", certificateCount: 1 },
+  ]);
+  for (const secret of [
+    "BEGIN CERTIFICATE",
+    "private-user",
+    "private-password",
+    "postgresql://",
+  ]) {
+    assert.equal(serializedLogs.includes(secret), false, `log leaked ${secret}`);
   }
 });
 
@@ -298,7 +330,7 @@ test("invalid CA diagnostics never log the certificate or connection credentials
   const serializedLogs = JSON.stringify(logs);
 
   assert.equal(response.status, 503);
-  assert.equal(result.code, "DATABASE_CA_INVALID");
+  assert.equal(result.code, "DATABASE_CA_X509_INVALID");
   assert.equal(logs.length, 1);
   for (const secret of [
     "private-ca-content",

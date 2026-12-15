@@ -56,19 +56,24 @@ function databaseCaCertificate(env) {
   const remainder = pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g, "").trim();
   if (!certificates.length || remainder) {
     throw new DatabaseUnavailableError(
-      "DATABASE_CA_INVALID",
-      "DATABASE_SSL_CA não contém um certificado CA válido em formato PEM.",
+      "DATABASE_CA_PEM_MALFORMED",
+      "DATABASE_SSL_CA precisa conter blocos PEM completos, sem conteúdo adicional.",
     );
   }
 
+  let parsedCertificates;
   try {
-    if (certificates.some((certificate) => !new X509Certificate(certificate).ca)) {
-      throw new Error("Certificate is not a CA.");
-    }
+    parsedCertificates = certificates.map((certificate) => new X509Certificate(certificate));
   } catch {
     throw new DatabaseUnavailableError(
-      "DATABASE_CA_INVALID",
-      "DATABASE_SSL_CA não contém um certificado CA válido em formato PEM.",
+      "DATABASE_CA_X509_INVALID",
+      "Um bloco PEM de DATABASE_SSL_CA não pode ser interpretado como certificado X.509.",
+    );
+  }
+  if (parsedCertificates.some((certificate) => !certificate.ca)) {
+    throw new DatabaseUnavailableError(
+      "DATABASE_CA_NOT_CA",
+      "DATABASE_SSL_CA contém um certificado X.509 que não é uma autoridade certificadora.",
     );
   }
 
@@ -128,7 +133,13 @@ export function createDatabasePoolOptions(env = process.env) {
 
 export function getDatabase(env = process.env) {
   const options = createDatabasePoolOptions(env);
-  if (!pool) pool = new Pool(options);
+  if (!pool) {
+    console.info("Database CA validation", {
+      status: "CA_VALID",
+      certificateCount: (options.ssl.ca.match(/-----BEGIN CERTIFICATE-----/g) || []).length,
+    });
+    pool = new Pool(options);
+  }
   return pool;
 }
 
